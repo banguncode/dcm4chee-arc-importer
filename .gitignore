@@ -1,0 +1,18 @@
+# Local configuration (contains credentials)
+.env
+.env.*
+!.env.example
+
+# Runtime output
+*.log
+nohup.out
+.dcm4chee-import/
+state/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
