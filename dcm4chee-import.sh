@@ -472,20 +472,111 @@ prepare_list() {
 }
 
 LAST_HTTP=""
+LAST_ERR=""
+RESP_FILE="$STATE_DIR/.http_response.$$"
 
-# Returns 0 = success, 1 = rejected by server, 2 = server/auth unavailable.
-upload_chunk() {
-    local F="$1" MAX="$2" ATTEMPT=0 CODE="000"
+cleanup() {
+    rm -f "$RESP_FILE"
+}
+
+trap cleanup EXIT
+
+# Extract a short single-line error summary from an HTTP response body file.
+extract_error() {
+    local FILE="$1" MSG=""
+
+    [[ -s "$FILE" ]] || return 0
+
+    MSG=$(jq -r '.errorMessage // .error_description // .error // empty' "$FILE" 2>/dev/null)
+
+    if [[ -z "$MSG" ]]; then
+        MSG=$(head -n 30 "$FILE" 2>/dev/null | sed 's/<[^>]*>/ /g')
+    fi
+
+    MSG="${MSG:0:600}"
+    MSG="${MSG//$'\r'/ }"
+    MSG="${MSG//$'\n'/ }"
+    MSG="${MSG//$'\t'/ }"
+    MSG=$(printf '%s' "$MSG" | sed 's/  */ /g; s/^ //; s/ $//')
+
+    printf '%s' "${MSG:0:200}"
+}
+
+# Verify that dcm4chee-arc endpoint, AET, storage ID, and auth roles are ready
+# before indexing or modifying chunk states. An empty payload touches no files/DB.
+check_endpoint() {
+    local CODE="000" DETAIL=""
     local -a AUTH_HDR=()
+
+    echo "[CHECK] Verifying endpoint: $API_URL"
+
+    [[ "$AUTH_ENABLED" == true ]] && AUTH_HDR=(-H "Authorization: Bearer $TOKEN")
+
+    : > "$RESP_FILE"
+    CODE=$(curl -sS \
+        --connect-timeout 10 \
+        --max-time 30 \
+        -o "$RESP_FILE" \
+        -w "%{http_code}" \
+        -H "Expect:" \
+        "${AUTH_HDR[@]}" \
+        -H "Content-Type: text/plain" \
+        --data-binary "" \
+        "$API_URL" 2>/dev/null)
+
+    CODE="${CODE:-000}"
+
+    case "$CODE" in
+        200|202|204|409)
+            echo "[CHECK] Endpoint ready (HTTP $CODE)."
+            return 0
+            ;;
+    esac
+
+    DETAIL=$(extract_error "$RESP_FILE")
+
+    case "$CODE" in
+        000)
+            echo "[FATAL] Cannot reach dcm4chee-arc at: $API_URL" >&2
+            ;;
+        401)
+            if [[ "$AUTH_ENABLED" != true ]]; then
+                echo "[FATAL] Server requires authentication (HTTP 401). Set KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD in .env." >&2
+            else
+                echo "[FATAL] Token rejected by dcm4chee-arc (HTTP 401). Check KEYCLOAK_URL and realm configuration." >&2
+            fi
+            ;;
+        403)
+            echo "[FATAL] Access denied (HTTP 403). User '$USERNAME' lacks required role for AET '$PACS_AET'." >&2
+            ;;
+        404)
+            echo "[FATAL] Endpoint not found (HTTP 404). Check DCM4CHEE_BASE_URL, PACS_AET ('$PACS_AET'), and STORAGE_ID ('$STORAGE_ID')." >&2
+            ;;
+        *)
+            echo "[FATAL] Endpoint not ready (HTTP $CODE)." >&2
+            ;;
+    esac
+
+    [[ -n "$DETAIL" ]] && echo "[FATAL] Server detail: $DETAIL" >&2
+    return 1
+}
+
+# Returns 0 = success, 1 = rejected by server, 2 = endpoint/server/auth unavailable.
+upload_chunk() {
+    local F="$1" MAX="$2" ATTEMPT=0 AUTH_RETRIES=0 CODE="000" DETAIL=""
+    local -a AUTH_HDR=()
+
+    LAST_ERR=""
 
     while (( ATTEMPT < MAX )); do
         AUTH_HDR=()
         [[ "$AUTH_ENABLED" == true ]] && AUTH_HDR=(-H "Authorization: Bearer $TOKEN")
 
+        : > "$RESP_FILE"
         CODE=$(curl -sS \
             --connect-timeout 15 \
             --max-time 600 \
-            -o /dev/null \
+            -o "$RESP_FILE" \
             -w "%{http_code}" \
             -H "Expect:" \
             "${AUTH_HDR[@]}" \
@@ -506,24 +597,46 @@ upload_chunk() {
                     LAST_HTTP="401"
                     return 2
                 fi
+                AUTH_RETRIES=$((AUTH_RETRIES + 1))
+                if (( AUTH_RETRIES > 2 )); then
+                    LAST_HTTP="401"
+                    LAST_ERR=$(extract_error "$RESP_FILE")
+                    echo "[AUTH ERROR] Still unauthorized after token refresh (HTTP 401)."
+                    return 2
+                fi
                 echo "[AUTH] Refreshing token..."
                 if ! TOKEN=$(get_token); then
                     LAST_HTTP="401"
                     return 2
                 fi
-                ATTEMPT=$((ATTEMPT + 1))
                 sleep 1
                 ;;
+            403|405|406|415)
+                LAST_HTTP="$CODE"
+                LAST_ERR=$(extract_error "$RESP_FILE")
+                return 2
+                ;;
             *)
+                AUTH_RETRIES=0
                 ATTEMPT=$((ATTEMPT + 1))
-                echo "[RETRY] HTTP $CODE ($ATTEMPT/$MAX)"
-                sleep "$RETRY_DELAY"
+                DETAIL=$(extract_error "$RESP_FILE")
+                if [[ -n "$DETAIL" ]]; then
+                    echo "[RETRY] HTTP $CODE ($ATTEMPT/$MAX): $DETAIL"
+                else
+                    echo "[RETRY] HTTP $CODE ($ATTEMPT/$MAX)"
+                fi
+                (( ATTEMPT < MAX )) && sleep "$RETRY_DELAY"
                 ;;
         esac
     done
 
     LAST_HTTP="$CODE"
-    [[ "$CODE" == "000" ]] && return 2
+    LAST_ERR=$(extract_error "$RESP_FILE")
+    case "$CODE" in
+        000|404|502|503|504)
+            return 2
+            ;;
+    esac
     return 1
 }
 
@@ -547,13 +660,21 @@ process_chunk() {
     fi
 
     if (( RC == 2 )); then
-        echo "[ERROR] Server/auth unavailable (HTTP $LAST_HTTP)."
+        if [[ -n "$LAST_ERR" ]]; then
+            echo "[ERROR] Endpoint/server unavailable (HTTP $LAST_HTTP): $LAST_ERR"
+        else
+            echo "[ERROR] Endpoint/server unavailable (HTTP $LAST_HTTP)."
+        fi
         return 2
     fi
 
     if (( N <= 1 )); then
         mv "$F" "$F.fail"
-        echo "[FAIL] Problematic file (HTTP $LAST_HTTP): $(head -n1 "$F.fail")"
+        if [[ -n "$LAST_ERR" ]]; then
+            echo "[FAIL] Problematic file (HTTP $LAST_HTTP): $(head -n1 "$F.fail") ($LAST_ERR)"
+        else
+            echo "[FAIL] Problematic file (HTTP $LAST_HTTP): $(head -n1 "$F.fail")"
+        fi
         return 1
     fi
 
@@ -605,6 +726,8 @@ if [[ "$AUTH_ENABLED" == true ]]; then
         exit 1
     }
 fi
+
+check_endpoint || exit 1
 
 GRAND_TOTAL=0
 GRAND_SUCCESS=0
@@ -719,7 +842,7 @@ for REL in "${TARGETS[@]}"; do
 
     if [[ "$ABORTED" == true ]]; then
         STATUS="🛑"
-        STATUS_TEXT="PACS Import Stopped (server unavailable)"
+        STATUS_TEXT="PACS Import Stopped (HTTP ${LAST_HTTP:-000})"
     elif (( FAILED_FILES == 0 )); then
         STATUS="✅"
         STATUS_TEXT="PACS Import Completed"

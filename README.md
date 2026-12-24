@@ -271,7 +271,9 @@ Target yang sama tidak diproses dua kali walaupun disebut berulang.
 ```mermaid
 flowchart TD
     A[Baca .env dan argumen] --> B[Resolve TARGET ke folder]
-    B --> C{State target sudah COMPLETE?}
+    B --> PC{Pre-flight check endpoint}
+    PC -- gagal --> PF[Berhenti dengan pesan error server]
+    PC -- siap --> C{State target sudah COMPLETE?}
     C -- ya --> S[Lewati]
     C -- tidak --> D{Daftar file sudah ada?}
     D -- tidak --> E[find + split jadi chunk per BATCH_SIZE]
@@ -280,32 +282,35 @@ flowchart TD
     F --> G[POST chunk ke dcm4chee]
     G --> H{HTTP}
     H -- 200/202/409 --> I[Tandai .done]
-    H -- 401 --> J[Refresh token, coba lagi]
+    H -- 401 --> J[Refresh token tanpa kurangi retry]
+    H -- 403/405/406/415 --> O[Hentikan semua, simpan progres]
     H -- lainnya --> K[Retry sampai MAX_RETRY]
-    K -- tetap gagal --> L{Isi chunk > 1 file?}
+    K -- tetap 000/404/502/503/504 --> O
+    K -- tetap gagal karena isi batch --> L{Isi chunk > 1 file?}
     L -- ya --> M[Belah dua, proses tiap belahan]
     L -- tidak --> N[Tandai .fail]
-    K -- server tidak terjangkau --> O[Hentikan semua, simpan progres]
     I --> P[Laporan target + Telegram]
     N --> P
 ```
 
 Detail:
 
-1. **Indexing.** Untuk setiap target, script menjalankan `find` sekali dan memecah hasilnya menjadi file chunk berisi maksimal `BATCH_SIZE` path. File yang dilewati:
+1. **Pre-flight check.** Sebelum indexing atau memproses state, script mengirim satu `POST` kosong ke `API_URL` untuk memastikan server dcm4chee terjangkau, autentikasi/role Keycloak diterima, serta `PACS_AET` dan `STORAGE_ID` terdaftar. Kalau belum siap atau konfigurasi salah, script langsung berhenti beserta detail pesan dari server tanpa mengubah state.
+2. **Indexing.** Untuk setiap target, script menjalankan `find` sekali dan memecah hasilnya menjadi file chunk berisi maksimal `BATCH_SIZE` path. File yang dilewati:
    - file kosong (0 byte),
    - file `*.md5` (bisa ditambah lewat array `EXCLUDE_NAMES` di script).
 
    Folder yang tidak bisa dibaca dicatat di `find_errors.log` dan diberi peringatan, tapi proses tetap jalan.
 
-2. **Upload.** Setiap chunk dikirim sebagai body `text/plain` ke `API_URL`. Timeout per request 10 menit.
-3. **Respons:**
+3. **Upload.** Setiap chunk dikirim sebagai body `text/plain` ke `API_URL`. Timeout per request 10 menit.
+4. **Respons:**
    - `200`, `202`, `409`: dianggap berhasil (`409` biasanya berarti instance sudah terdaftar).
-   - `401`: token di-refresh lalu dicoba lagi. Kalau autentikasi tidak dikonfigurasi, proses dihentikan.
-   - Kode lain: dicoba lagi sampai `MAX_RETRY` kali dengan jeda `RETRY_DELAY` detik.
-   - Tidak ada respons sama sekali (server mati/jaringan putus) setelah semua percobaan: **seluruh proses dihentikan** supaya file tidak salah ditandai gagal. Progres tetap tersimpan.
-4. **Isolasi file gagal.** Kalau server menolak sebuah chunk, chunk dibelah dua dan tiap belahan dicoba lagi (`SPLIT_RETRY` kali). Proses berulang sampai tersisa file tunggal yang ditolak. File itu ditandai `.fail` dan dicatat di `failed_files.txt`. Akibatnya, satu file rusak tidak menggagalkan ribuan file lain dalam batch yang sama.
-5. **Laporan.** Setelah tiap target selesai, script mencetak ringkasan (total, sukses, gagal) dan mengirimnya ke Telegram. Di akhir dicetak ringkasan seluruh target.
+   - `401`: token di-refresh tanpa mengurangi jatah `MAX_RETRY` upload, lalu dicoba lagi. Kalau autentikasi tidak dikonfigurasi atau tetap ditolak setelah refresh, proses dihentikan.
+   - `403`, `405`, `406`, `415`: masalah hak akses/konfigurasi endpoint — proses langsung **dihentikan** tanpa membelah batch.
+   - Kode lain: dicoba lagi sampai `MAX_RETRY` kali dengan jeda `RETRY_DELAY` detik sambil menampilkan ringkasan pesan error server.
+   - `000` (server mati/jaringan putus), `404` (endpoint/storage/AET tidak ditemukan atau WildFly sedang redeploy), `502`, `503`, `504` setelah semua percobaan habis: **seluruh proses dihentikan** supaya batch sehat tidak ikut dibelah dan salah ditandai gagal. Progres tetap tersimpan.
+5. **Isolasi file gagal.** Kalau server menolak isi sebuah chunk (misal `500` atau `400` akibat file korup), chunk dibelah dua dan tiap belahan dicoba lagi (`SPLIT_RETRY` kali). Proses berulang sampai tersisa file tunggal yang ditolak. File itu ditandai `.fail` dan dicatat di `failed_files.txt`. Akibatnya, satu file rusak tidak menggagalkan ribuan file lain dalam batch yang sama.
+6. **Laporan.** Setelah tiap target selesai, script mencetak ringkasan (total, sukses, gagal) dan mengirimnya ke Telegram. Di akhir dicetak ringkasan seluruh target.
 
 ---
 
@@ -433,8 +438,9 @@ Karena ada lock, cron tidak akan menjalankan proses kedua kalau proses sebelumny
 | `[ERROR] Another instance is already running`              | Ada proses lain yang memakai `STATE_DIR` yang sama. Tunggu selesai, atau pakai `STATE_DIR` berbeda                                                 |
 | `[ERROR] Folder is outside the storage`                    | Path absolut tidak berada di dalam `STORAGE_DIR`                                                                                                   |
 | `[ERROR] Unknown folder or format`                         | Folder tidak ada dan argumen bukan format tahun/tanggal yang dikenali                                                                              |
-| `[RETRY] HTTP 404`                                         | `API_URL` salah: cek `DCM4CHEE_BASE_URL`, `PACS_AET`, dan `STORAGE_ID`                                                                             |
-| `[RETRY] HTTP 000`                                         | Server dcm4chee tidak terjangkau atau timeout                                                                                                      |
+| `[FATAL] Endpoint not found (HTTP 404)` / `[RETRY] HTTP 404` | `API_URL` belum siap atau salah: cek `DCM4CHEE_BASE_URL`, `PACS_AET`, dan `STORAGE_ID` (lihat baris `Server detail`)                               |
+| `[FATAL] Access denied (HTTP 403)`                         | User Keycloak tidak punya role untuk mengakses `PACS_AET` tersebut                                                                                 |
+| `[FATAL] Cannot reach dcm4chee-arc` / `[RETRY] HTTP 000`   | Server dcm4chee tidak terjangkau atau timeout                                                                                                      |
 | `[FAIL] Problematic file`                                  | Server menolak file tersebut (bukan DICOM valid, rusak, atau path tidak ditemukan oleh dcm4chee). Lihat `failed_files.txt` dan log server dcm4chee |
 | Semua file gagal padahal file ada                          | Root storage `STORAGE_ID` di dcm4chee tidak sama dengan `STORAGE_DIR`, sehingga path relatif yang dikirim tidak cocok                              |
 
