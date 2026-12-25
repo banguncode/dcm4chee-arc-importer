@@ -6,7 +6,7 @@ Script ini dirancang untuk proses rekonstruksi atau migrasi sistem dcm4chee-arc 
 
 Fitur utama:
 
-- **Batch**: file dikirim per kelompok (default 5.000 path per request).
+- **Batch**: file dikirim per kelompok (default 2.000 path per request).
 - **Bisa dilanjutkan (resume)**: progres disimpan per target. Kalau terhenti (Ctrl+C, server mati, reboot), jalankan perintah yang sama untuk melanjutkan.
 - **Isolasi file bermasalah**: batch yang ditolak server otomatis dibelah dua berulang kali sampai ketemu file yang gagal.
 - **Target fleksibel**: folder, tahun, rentang tahun, tanggal, atau rentang tanggal.
@@ -142,7 +142,7 @@ Kalau salah satu kosong, notifikasi dimatikan. Lihat [Notifikasi Telegram](#noti
 | Variabel        | Default                | Keterangan                                                                                                                     |
 | --------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `STATE_DIR`     | `~/.dcm4chee-import`   | Folder penyimpanan progres. Harus bisa ditulis oleh user yang menjalankan script                                               |
-| `BATCH_SIZE`    | `5000`                 | Jumlah path per request                                                                                                        |
+| `BATCH_SIZE`    | `2000`                 | Jumlah path per request                                                                                                        |
 | `MAX_RETRY`     | `10`                   | Jumlah percobaan per batch untuk error selain 401                                                                              |
 | `RETRY_DELAY`   | `5`                    | Jeda antar percobaan (detik)                                                                                                   |
 | `SPLIT_ON_FAIL` | `true`                 | Belah batch yang gagal untuk mencari file bermasalah. `false` = batch gagal dibiarkan utuh dan dicoba lagi pada run berikutnya |
