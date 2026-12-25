@@ -116,12 +116,44 @@ while (( $# )); do
     shift
 done
 
-for CMD in curl jq find split date md5sum sed head tail wc; do
+for CMD in curl jq find split date md5sum sed head tail wc tr; do
     if ! command -v "$CMD" >/dev/null 2>&1; then
         echo "[ERROR] Missing dependency: $CMD"
         exit 1
     fi
 done
+
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+    now_ts()  { printf '%(%Y-%m-%d %H:%M:%S)T' -1; }
+    now_sec() { printf '%(%s)T' -1; }
+else
+    now_ts()  { date '+%Y-%m-%d %H:%M:%S'; }
+    now_sec() { date '+%s'; }
+fi
+
+log() {
+    printf '[%s] %s\n' "$(now_ts)" "$*"
+}
+
+log_err() {
+    printf '[%s] %s\n' "$(now_ts)" "$*" >&2
+}
+
+format_duration() {
+    local TOTAL="${1:-0}" D H M S
+
+    (( TOTAL < 0 )) && TOTAL=0
+    D=$(( TOTAL / 86400 ))
+    H=$(( (TOTAL % 86400) / 3600 ))
+    M=$(( (TOTAL % 3600) / 60 ))
+    S=$(( TOTAL % 60 ))
+
+    if (( D > 0 )); then
+        printf '%dd %02dh %02dm %02ds' "$D" "$H" "$M" "$S"
+    else
+        printf '%02dh %02dm %02ds' "$H" "$M" "$S"
+    fi
+}
 
 send_tele() {
     local MSG="$1" RESP TRY
@@ -137,11 +169,11 @@ send_tele() {
             --data-urlencode "parse_mode=HTML" 2>&1)
 
         if [[ "$(echo "$RESP" | jq -r '.ok // false' 2>/dev/null)" == "true" ]]; then
-            echo "[TELE] Sent."
+            log "[TELE] Sent."
             return 0
         fi
 
-        echo "[TELE] Send failed ($TRY/3): $RESP" >&2
+        log_err "[TELE] Send failed ($TRY/3): $RESP"
         sleep 2
     done
 
@@ -151,7 +183,7 @@ send_tele() {
 get_token() {
     local RESPONSE HTTP_CODE BODY TOKEN CURL_EXIT ERROR
 
-    echo "[AUTH] Requesting token from Keycloak..." >&2
+    log_err "[AUTH] Requesting token from Keycloak..."
 
     RESPONSE=$(curl -sS -k \
         --connect-timeout 10 \
@@ -167,7 +199,7 @@ get_token() {
     CURL_EXIT=$?
 
     if (( CURL_EXIT != 0 )); then
-        echo "[AUTH ERROR] curl failed, exit code: $CURL_EXIT" >&2
+        log_err "[AUTH ERROR] curl failed, exit code: $CURL_EXIT"
         return 1
     fi
 
@@ -177,12 +209,12 @@ get_token() {
 
     if [[ -z "$TOKEN" ]]; then
         ERROR=$(echo "$BODY" | jq -r '.error_description // .error // "Unknown response"' 2>/dev/null)
-        echo "[AUTH ERROR] HTTP: $HTTP_CODE" >&2
-        echo "[AUTH ERROR] Detail: $ERROR" >&2
+        log_err "[AUTH ERROR] HTTP: $HTTP_CODE"
+        log_err "[AUTH ERROR] Detail: $ERROR"
         return 1
     fi
 
-    echo "[AUTH] Token acquired." >&2
+    log_err "[AUTH] Token acquired."
     printf '%s' "$TOKEN"
 }
 
@@ -220,7 +252,7 @@ to_rel() {
     fi
 
     if [[ "$ABS" != "$STORAGE_REAL"/* ]]; then
-        echo "[ERROR] Folder is outside the storage ($STORAGE_REAL): $1" >&2
+        log_err "[ERROR] Folder is outside the storage ($STORAGE_REAL): $1"
         return 2
     fi
 
@@ -250,10 +282,50 @@ mkdir -p "$STATE_DIR" || {
     exit 1
 }
 
+is_target_active() {
+    local ST_DIR="$1" ACTIVE_PID="" ACTIVE_SINCE="" CMDLINE="" SELF_NAME="${BASH_SOURCE[0]##*/}"
+
+    [[ -f "$ST_DIR/active" ]] || return 1
+
+    # shellcheck disable=SC1090
+    source "$ST_DIR/active" 2>/dev/null || return 1
+
+    [[ "$ACTIVE_PID" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$ACTIVE_PID" 2>/dev/null || return 1
+
+    if [[ -r "/proc/$ACTIVE_PID/cmdline" ]]; then
+        CMDLINE=$(tr '\0' ' ' < "/proc/$ACTIVE_PID/cmdline" 2>/dev/null)
+        [[ "$CMDLINE" == *"$SELF_NAME"* ]] || return 1
+    fi
+
+    return 0
+}
+
+get_target_elapsed() {
+    local ST_DIR="$1" SAVED=0 NOW EXTRA=0 ACTIVE_PID="" ACTIVE_SINCE=""
+
+    if [[ -f "$ST_DIR/elapsed" ]]; then
+        SAVED=$(<"$ST_DIR/elapsed")
+        [[ "$SAVED" =~ ^[0-9]+$ ]] || SAVED=0
+    fi
+
+    if is_target_active "$ST_DIR"; then
+        # shellcheck disable=SC1090
+        source "$ST_DIR/active" 2>/dev/null
+        if [[ "$ACTIVE_SINCE" =~ ^[0-9]+$ ]]; then
+            NOW=$(now_sec)
+            EXTRA=$(( NOW - ACTIVE_SINCE ))
+            (( EXTRA < 0 )) && EXTRA=0
+        fi
+    fi
+
+    echo $(( SAVED + EXTRA ))
+}
+
 if [[ "$MODE" == "status" ]]; then
     echo
-    printf '%-10s %10s %10s %10s  %s\n' "STATUS" "TOTAL" "SUCCESS" "REMAINING" "FOLDER"
-    printf '%s\n' "--------------------------------------------------------------------------"
+    printf '%-10s %10s %10s %10s %15s  %s\n' "STATUS" "TOTAL" "SUCCESS" "REMAINING" "ELAPSED" "FOLDER"
+    printf '%s\n' "------------------------------------------------------------------------------------------"
 
     for META in "$STATE_DIR"/.[!.]*/meta "$STATE_DIR"/..?*/meta "$STATE_DIR"/[!.]*/meta; do
         D="${META%/meta}"
@@ -264,13 +336,22 @@ if [[ "$MODE" == "status" ]]; then
 
         DONE=$(count_lines "$D"/chunks/*.done)
         TOTAL="${META_TOTAL:-?}"
+        ELAPSED=$(format_duration "$(get_target_elapsed "$D")")
 
         if [[ -f "$D/COMPLETE" ]]; then
             ST="DONE"
         elif [[ -f "$D/LIST_OK" ]]; then
-            ST="RUNNING"
+            if is_target_active "$D"; then
+                ST="RUNNING"
+            else
+                ST="STOPPED"
+            fi
         else
-            ST="INDEXING"
+            if is_target_active "$D"; then
+                ST="INDEXING"
+            else
+                ST="STOPPED"
+            fi
         fi
 
         if [[ "$TOTAL" =~ ^[0-9]+$ ]]; then
@@ -279,7 +360,7 @@ if [[ "$MODE" == "status" ]]; then
             LEFT="?"
         fi
 
-        printf '%-10s %10s %10s %10s  %s\n' "$ST" "$TOTAL" "$DONE" "$LEFT" "$META_PATH"
+        printf '%-10s %10s %10s %10s %15s  %s\n' "$ST" "$TOTAL" "$DONE" "$LEFT" "$ELAPSED" "$META_PATH"
     done
 
     echo
@@ -288,29 +369,29 @@ fi
 
 (( ${#ARGS[@]} > 0 )) || usage 1
 
-[[ "$ENV_LOADED" != true ]] && echo "[WARN] .env file not found: $ENV_FILE"
+[[ "$ENV_LOADED" != true ]] && log "[WARN] .env file not found: $ENV_FILE"
 
 if [[ -n "$USERNAME" && -n "$PASSWORD" ]]; then
     AUTH_ENABLED=true
 elif [[ -z "$USERNAME" && -z "$PASSWORD" ]]; then
     AUTH_ENABLED=false
-    echo "[INFO] Keycloak not configured, sending requests without authentication."
+    log "[INFO] Keycloak not configured, sending requests without authentication."
 else
-    echo "[ERROR] Set both KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD (or leave both empty)."
+    log "[ERROR] Set both KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD (or leave both empty)."
     exit 1
 fi
 
 if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
-    echo "[INFO] Telegram not configured, notifications disabled."
+    log "[INFO] Telegram not configured, notifications disabled."
 fi
 
-echo "[INFO] API URL: $API_URL"
+log "[INFO] API URL: $API_URL"
 
 # Prevent two instances from working on the same state.
 if command -v flock >/dev/null 2>&1; then
     exec 9>"$STATE_DIR/.lock"
     if ! flock -n 9; then
-        echo "[ERROR] Another instance is already running (lock: $STATE_DIR/.lock)"
+        log "[ERROR] Another instance is already running (lock: $STATE_DIR/.lock)"
         exit 1
     fi
 fi
@@ -340,7 +421,7 @@ resolve_date() {
         fi
     done
 
-    echo "[SKIP] No folder found for date $D"
+    log "[SKIP] No folder found for date $D"
 }
 
 resolve_part() {
@@ -361,12 +442,12 @@ resolve_part() {
         END_DATE="${BASH_REMATCH[2]}"
 
         if ! valid_date "$START_DATE" || ! valid_date "$END_DATE"; then
-            echo "[ERROR] Invalid date: $PART"
+            log "[ERROR] Invalid date: $PART"
             exit 1
         fi
 
         if [[ "$START_DATE" > "$END_DATE" ]]; then
-            echo "[ERROR] Start date is after end date: $PART"
+            log "[ERROR] Start date is after end date: $PART"
             exit 1
         fi
 
@@ -378,7 +459,7 @@ resolve_part() {
 
     elif [[ "$PART" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
         if ! valid_date "$PART"; then
-            echo "[ERROR] Invalid date: $PART"
+            log "[ERROR] Invalid date: $PART"
             exit 1
         fi
         resolve_date "$PART"
@@ -388,7 +469,7 @@ resolve_part() {
         END_YEAR="${BASH_REMATCH[2]}"
 
         if (( 10#$START_YEAR > 10#$END_YEAR )); then
-            echo "[ERROR] Invalid year range: $PART"
+            log "[ERROR] Invalid year range: $PART"
             exit 1
         fi
 
@@ -397,15 +478,15 @@ resolve_part() {
             if REL=$(to_rel "$YS" 2>/dev/null); then
                 add_target "$REL" "$YS"
             else
-                echo "[SKIP] Folder not found: $YS"
+                log "[SKIP] Folder not found: $YS"
             fi
         done
 
     elif [[ "$PART" =~ ^[0-9]{4}$ ]]; then
-        echo "[SKIP] Folder not found: $PART"
+        log "[SKIP] Folder not found: $PART"
 
     else
-        echo "[ERROR] Unknown folder or format: $PART"
+        log "[ERROR] Unknown folder or format: $PART"
         exit 1
     fi
 }
@@ -424,18 +505,19 @@ for ARG in "${ARGS[@]}"; do
 done
 
 if (( ${#TARGETS[@]} == 0 )); then
-    echo "[INFO] Nothing to process."
+    log "[INFO] Nothing to process."
     exit 0
 fi
 
 # Build the file list once per target and keep it in the state directory.
 prepare_list() {
-    local STATE="$1" REL="$2" N TOTAL
+    local STATE="$1" REL="$2" N TOTAL T0
     local -a EX=() PS
 
     [[ -f "$STATE/LIST_OK" ]] && return 0
 
-    echo "[INDEX] Building file list for: $REL"
+    log "[INDEX] Building file list for: $REL"
+    T0=$SECONDS
 
     rm -rf "$STATE/chunks" "$STATE/chunks.tmp"
     mkdir -p "$STATE/chunks.tmp" || return 1
@@ -451,11 +533,11 @@ prepare_list() {
     PS=("${PIPESTATUS[@]}")
 
     if (( PS[1] != 0 || PS[2] != 0 )); then
-        echo "[ERROR] Failed to build file list."
+        log "[ERROR] Failed to build file list."
         return 1
     fi
 
-    (( PS[0] != 0 )) && echo "[WARN] Some files/folders could not be read, see: $STATE/find_errors.log"
+    (( PS[0] != 0 )) && log "[WARN] Some files/folders could not be read, see: $STATE/find_errors.log"
 
     mv "$STATE/chunks.tmp" "$STATE/chunks" || return 1
 
@@ -464,18 +546,70 @@ prepare_list() {
     {
         printf 'META_PATH=%q\n'    "$REL"
         printf 'META_TOTAL=%q\n'   "$TOTAL"
-        printf 'META_INDEXED=%q\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf 'META_INDEXED=%q\n' "$(now_ts)"
     } > "$STATE/meta"
 
     touch "$STATE/LIST_OK"
-    echo "[INDEX] Done: $TOTAL files"
+    log "[INDEX] Done: $TOTAL files ($(( SECONDS - T0 ))s)"
 }
 
 LAST_HTTP=""
 LAST_ERR=""
 RESP_FILE="$STATE_DIR/.http_response.$$"
+CURRENT_STATE=""
+SLICE_START=0
+SESSION_ELAPSED=0
+
+write_active() {
+    local ST_DIR="$1" SINCE="$2"
+
+    {
+        printf 'ACTIVE_PID=%q\n'   "$$"
+        printf 'ACTIVE_SINCE=%q\n' "$SINCE"
+    } > "$ST_DIR/active.tmp" && mv "$ST_DIR/active.tmp" "$ST_DIR/active"
+}
+
+start_target_timer() {
+    CURRENT_STATE="$1"
+    SESSION_ELAPSED=0
+    SLICE_START=$(now_sec)
+    write_active "$CURRENT_STATE" "$SLICE_START"
+}
+
+checkpoint_elapsed() {
+    local NOW DELTA SAVED=0 TOTAL
+
+    [[ -n "$CURRENT_STATE" && -d "$CURRENT_STATE" ]] || return 0
+    (( SLICE_START > 0 )) || return 0
+
+    NOW=$(now_sec)
+    DELTA=$(( NOW - SLICE_START ))
+    (( DELTA < 0 )) && DELTA=0
+
+    if [[ -f "$CURRENT_STATE/elapsed" ]]; then
+        SAVED=$(<"$CURRENT_STATE/elapsed")
+        [[ "$SAVED" =~ ^[0-9]+$ ]] || SAVED=0
+    fi
+
+    TOTAL=$(( SAVED + DELTA ))
+    SESSION_ELAPSED=$(( SESSION_ELAPSED + DELTA ))
+    SLICE_START="$NOW"
+
+    printf '%s\n' "$TOTAL" > "$CURRENT_STATE/elapsed.tmp" &&
+        mv "$CURRENT_STATE/elapsed.tmp" "$CURRENT_STATE/elapsed"
+    write_active "$CURRENT_STATE" "$SLICE_START"
+}
+
+stop_target_timer() {
+    [[ -n "$CURRENT_STATE" ]] || return 0
+    checkpoint_elapsed
+    rm -f "$CURRENT_STATE/active" "$CURRENT_STATE/active.tmp"
+    CURRENT_STATE=""
+    SLICE_START=0
+}
 
 cleanup() {
+    stop_target_timer
     rm -f "$RESP_FILE"
 }
 
@@ -508,7 +642,7 @@ check_endpoint() {
     local CODE="000" DETAIL=""
     local -a AUTH_HDR=()
 
-    echo "[CHECK] Verifying endpoint: $API_URL"
+    log "[CHECK] Verifying endpoint: $API_URL"
 
     [[ "$AUTH_ENABLED" == true ]] && AUTH_HDR=(-H "Authorization: Bearer $TOKEN")
 
@@ -528,7 +662,7 @@ check_endpoint() {
 
     case "$CODE" in
         200|202|204|409)
-            echo "[CHECK] Endpoint ready (HTTP $CODE)."
+            log "[CHECK] Endpoint ready (HTTP $CODE)."
             return 0
             ;;
     esac
@@ -537,27 +671,27 @@ check_endpoint() {
 
     case "$CODE" in
         000)
-            echo "[FATAL] Cannot reach dcm4chee-arc at: $API_URL" >&2
+            log_err "[FATAL] Cannot reach dcm4chee-arc at: $API_URL"
             ;;
         401)
             if [[ "$AUTH_ENABLED" != true ]]; then
-                echo "[FATAL] Server requires authentication (HTTP 401). Set KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD in .env." >&2
+                log_err "[FATAL] Server requires authentication (HTTP 401). Set KEYCLOAK_USERNAME and KEYCLOAK_PASSWORD in .env."
             else
-                echo "[FATAL] Token rejected by dcm4chee-arc (HTTP 401). Check KEYCLOAK_URL and realm configuration." >&2
+                log_err "[FATAL] Token rejected by dcm4chee-arc (HTTP 401). Check KEYCLOAK_URL and realm configuration."
             fi
             ;;
         403)
-            echo "[FATAL] Access denied (HTTP 403). User '$USERNAME' lacks required role for AET '$PACS_AET'." >&2
+            log_err "[FATAL] Access denied (HTTP 403). User '$USERNAME' lacks required role for AET '$PACS_AET'."
             ;;
         404)
-            echo "[FATAL] Endpoint not found (HTTP 404). Check DCM4CHEE_BASE_URL, PACS_AET ('$PACS_AET'), and STORAGE_ID ('$STORAGE_ID')." >&2
+            log_err "[FATAL] Endpoint not found (HTTP 404). Check DCM4CHEE_BASE_URL, PACS_AET ('$PACS_AET'), and STORAGE_ID ('$STORAGE_ID')."
             ;;
         *)
-            echo "[FATAL] Endpoint not ready (HTTP $CODE)." >&2
+            log_err "[FATAL] Endpoint not ready (HTTP $CODE)."
             ;;
     esac
 
-    [[ -n "$DETAIL" ]] && echo "[FATAL] Server detail: $DETAIL" >&2
+    [[ -n "$DETAIL" ]] && log_err "[FATAL] Server detail: $DETAIL"
     return 1
 }
 
@@ -593,7 +727,7 @@ upload_chunk() {
                 ;;
             401)
                 if [[ "$AUTH_ENABLED" != true ]]; then
-                    echo "[AUTH ERROR] Server requires authentication (HTTP 401). Set KEYCLOAK_USERNAME/KEYCLOAK_PASSWORD in .env."
+                    log "[AUTH ERROR] Server requires authentication (HTTP 401). Set KEYCLOAK_USERNAME/KEYCLOAK_PASSWORD in .env."
                     LAST_HTTP="401"
                     return 2
                 fi
@@ -601,10 +735,10 @@ upload_chunk() {
                 if (( AUTH_RETRIES > 2 )); then
                     LAST_HTTP="401"
                     LAST_ERR=$(extract_error "$RESP_FILE")
-                    echo "[AUTH ERROR] Still unauthorized after token refresh (HTTP 401)."
+                    log "[AUTH ERROR] Still unauthorized after token refresh (HTTP 401)."
                     return 2
                 fi
-                echo "[AUTH] Refreshing token..."
+                log "[AUTH] Refreshing token..."
                 if ! TOKEN=$(get_token); then
                     LAST_HTTP="401"
                     return 2
@@ -621,9 +755,9 @@ upload_chunk() {
                 ATTEMPT=$((ATTEMPT + 1))
                 DETAIL=$(extract_error "$RESP_FILE")
                 if [[ -n "$DETAIL" ]]; then
-                    echo "[RETRY] HTTP $CODE ($ATTEMPT/$MAX): $DETAIL"
+                    log "[RETRY] HTTP $CODE ($ATTEMPT/$MAX): $DETAIL"
                 else
-                    echo "[RETRY] HTTP $CODE ($ATTEMPT/$MAX)"
+                    log "[RETRY] HTTP $CODE ($ATTEMPT/$MAX)"
                 fi
                 (( ATTEMPT < MAX )) && sleep "$RETRY_DELAY"
                 ;;
@@ -643,48 +777,53 @@ upload_chunk() {
 # Chunk state is kept in the file suffix: (none)=pending, .done, .split, .fail
 # Returns 0 = all ok, 1 = some files failed, 2 = server unavailable (abort).
 process_chunk() {
-    local F="$1" MAX="$2" NAME N HALF RC RES=0 C
+    local F="$1" MAX="$2" NAME N HALF RC RES=0 C T0 DUR
 
     NAME=$(basename "$F")
     N=$(( $(wc -l < "$F") ))
 
-    echo "[BATCH] $NAME ($N files)"
+    log "[BATCH] $NAME ($N files)"
+    T0=$SECONDS
 
     upload_chunk "$F" "$MAX"
     RC=$?
+    DUR=$(( SECONDS - T0 ))
 
     if (( RC == 0 )); then
         mv "$F" "$F.done"
-        echo "[OK] $NAME succeeded (HTTP $LAST_HTTP)"
+        checkpoint_elapsed
+        log "[OK] $NAME succeeded (HTTP $LAST_HTTP, ${DUR}s)"
         return 0
     fi
 
     if (( RC == 2 )); then
         if [[ -n "$LAST_ERR" ]]; then
-            echo "[ERROR] Endpoint/server unavailable (HTTP $LAST_HTTP): $LAST_ERR"
+            log "[ERROR] Endpoint/server unavailable (HTTP $LAST_HTTP, ${DUR}s): $LAST_ERR"
         else
-            echo "[ERROR] Endpoint/server unavailable (HTTP $LAST_HTTP)."
+            log "[ERROR] Endpoint/server unavailable (HTTP $LAST_HTTP, ${DUR}s)."
         fi
         return 2
     fi
 
     if (( N <= 1 )); then
         mv "$F" "$F.fail"
+        checkpoint_elapsed
         if [[ -n "$LAST_ERR" ]]; then
-            echo "[FAIL] Problematic file (HTTP $LAST_HTTP): $(head -n1 "$F.fail") ($LAST_ERR)"
+            log "[FAIL] Problematic file (HTTP $LAST_HTTP, ${DUR}s): $(head -n1 "$F.fail") ($LAST_ERR)"
         else
-            echo "[FAIL] Problematic file (HTTP $LAST_HTTP): $(head -n1 "$F.fail")"
+            log "[FAIL] Problematic file (HTTP $LAST_HTTP, ${DUR}s): $(head -n1 "$F.fail")"
         fi
         return 1
     fi
 
     if [[ "$SPLIT_ON_FAIL" != true ]]; then
-        echo "[FAIL] $NAME failed, will be retried on the next run."
+        checkpoint_elapsed
+        log "[FAIL] $NAME failed (${DUR}s), will be retried on the next run."
         return 1
     fi
 
     HALF=$(( (N + 1) / 2 ))
-    echo "[SPLIT] $NAME failed (HTTP $LAST_HTTP), splitting: $HALF + $((N - HALF))"
+    log "[SPLIT] $NAME failed (HTTP $LAST_HTTP, ${DUR}s), splitting: $HALF + $((N - HALF))"
 
     head -n "$HALF" "$F"          > "${F}_a.tmp" &&
     tail -n "+$((HALF + 1))" "$F" > "${F}_b.tmp" &&
@@ -705,12 +844,20 @@ process_chunk() {
 CURRENT_LABEL=""
 
 on_interrupt() {
+    local CUR_ST="$CURRENT_STATE" ELAPSED_STR=""
+
+    stop_target_timer
+    if [[ -n "$CUR_ST" && -d "$CUR_ST" ]]; then
+        ELAPSED_STR=$(format_duration "$(get_target_elapsed "$CUR_ST")")
+    fi
+
     echo
-    echo "[INTERRUPT] Stopped. Progress saved in $STATE_DIR"
-    echo "[INTERRUPT] Re-run the same command to resume."
+    log "[INTERRUPT] Stopped. Progress saved in $STATE_DIR${ELAPSED_STR:+ (active time: $ELAPSED_STR)}"
+    log "[INTERRUPT] Re-run the same command to resume."
 
     send_tele "🛑 <b>PACS Import Interrupted</b>
-Last target: <b>${CURRENT_LABEL}</b>
+Last target: <b>${CURRENT_LABEL}</b>${ELAPSED_STR:+
+Active time: <b>${ELAPSED_STR}</b>}
 Progress saved, re-run to resume."
 
     exit 130
@@ -722,7 +869,7 @@ TOKEN=""
 
 if [[ "$AUTH_ENABLED" == true ]]; then
     TOKEN=$(get_token) || {
-        echo "[FATAL] Failed to get Keycloak token."
+        log_err "[FATAL] Failed to get Keycloak token."
         exit 1
     }
 fi
@@ -732,6 +879,8 @@ check_endpoint || exit 1
 GRAND_TOTAL=0
 GRAND_SUCCESS=0
 GRAND_FAILED=0
+GRAND_SESSION_ELAPSED=0
+GRAND_TOTAL_ELAPSED=0
 ABORTED=false
 
 for REL in "${TARGETS[@]}"; do
@@ -741,19 +890,20 @@ for REL in "${TARGETS[@]}"; do
     STATE=$(state_path_for "$REL")
 
     if [[ "$RESET" == true && -d "$STATE" ]]; then
-        echo "[RESET] Removing state: $REL"
+        log "[RESET] Removing state: $REL"
         rm -rf "$STATE"
     fi
 
     if [[ -f "$STATE/COMPLETE" ]]; then
-        echo "[SKIP] $LABEL already completed (use --reset to run again)."
+        log "[SKIP] $LABEL already completed (use --reset to run again)."
         continue
     fi
 
     mkdir -p "$STATE"
     [[ -f "$STATE/meta" ]] || printf 'META_PATH=%q\n' "$REL" > "$STATE/meta"
 
-    START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+    START_TIME=$(now_ts)
+    start_target_timer "$STATE"
 
     echo
     echo "================================================"
@@ -764,9 +914,12 @@ for REL in "${TARGETS[@]}"; do
     echo "================================================"
 
     if ! prepare_list "$STATE" "$REL"; then
-        echo "[ERROR] Skipping target: $LABEL"
+        stop_target_timer
+        log "[ERROR] Skipping target: $LABEL"
         continue
     fi
+
+    checkpoint_elapsed
 
     # Previously failed files are queued again; leftover temp files are removed.
     rm -f "$STATE"/chunks/*.tmp
@@ -788,10 +941,12 @@ for REL in "${TARGETS[@]}"; do
     done
 
     ALREADY=$(count_lines "$STATE"/chunks/*.done)
+    PREV_ELAPSED=$(format_duration "$(get_target_elapsed "$STATE")")
 
-    echo "[INFO] Total files         : $TOTAL_FILES"
-    echo "[INFO] Already done (state): $ALREADY"
-    echo "[INFO] Pending batches     : ${#PENDING[@]}"
+    log "[INFO] Total files         : $TOTAL_FILES"
+    log "[INFO] Already done (state): $ALREADY"
+    log "[INFO] Pending batches     : ${#PENDING[@]}"
+    log "[INFO] Active time so far  : $PREV_ELAPSED"
 
     I=0
     for F in "${PENDING[@]}"; do
@@ -799,7 +954,7 @@ for REL in "${TARGETS[@]}"; do
         [[ -f "$F" ]] || continue
 
         echo
-        echo "[QUEUE] $I/${#PENDING[@]}"
+        log "[QUEUE] $I/${#PENDING[@]}"
 
         process_chunk "$F" "$MAX_RETRY"
         if (( $? == 2 )); then
@@ -807,6 +962,12 @@ for REL in "${TARGETS[@]}"; do
             break
         fi
     done
+
+    stop_target_timer
+    THIS_SESSION_ELAPSED=$SESSION_ELAPSED
+    TARGET_ELAPSED=$(get_target_elapsed "$STATE")
+    SESSION_DURATION=$(format_duration "$THIS_SESSION_ELAPSED")
+    TOTAL_DURATION=$(format_duration "$TARGET_ELAPSED")
 
     SUCCESS_FILES=$(count_lines "$STATE"/chunks/*.done)
     FAILED_FILES=$(( TOTAL_FILES - SUCCESS_FILES ))
@@ -817,27 +978,31 @@ for REL in "${TARGETS[@]}"; do
         touch "$STATE/COMPLETE"
     fi
 
-    END_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+    END_TIME=$(now_ts)
 
     GRAND_TOTAL=$((GRAND_TOTAL + TOTAL_FILES))
     GRAND_SUCCESS=$((GRAND_SUCCESS + SUCCESS_FILES))
     GRAND_FAILED=$((GRAND_FAILED + FAILED_FILES))
+    GRAND_SESSION_ELAPSED=$((GRAND_SESSION_ELAPSED + THIS_SESSION_ELAPSED))
+    GRAND_TOTAL_ELAPSED=$((GRAND_TOTAL_ELAPSED + TARGET_ELAPSED))
 
     POST_LOG="================================================
-[POST] Target      : $LABEL
-[POST] Folder      : $REL
-[POST] Total files : $TOTAL_FILES
-[POST] Success     : $SUCCESS_FILES
-[POST] Failed      : $FAILED_FILES
-[POST] Finished    : $END_TIME
+[POST] Target       : $LABEL
+[POST] Folder       : $REL
+[POST] Total files  : $TOTAL_FILES
+[POST] Success      : $SUCCESS_FILES
+[POST] Failed       : $FAILED_FILES
+[POST] Session time : $SESSION_DURATION
+[POST] Total time   : $TOTAL_DURATION
+[POST] Finished     : $END_TIME
 ================================================"
 
     echo
     echo "$POST_LOG"
 
     if (( FAILED_FILES > 0 )); then
-        echo "[INFO] Failed file list: $STATE/failed_files.txt"
-        echo "[INFO] Re-run the same command to retry."
+        log "[INFO] Failed file list: $STATE/failed_files.txt"
+        log "[INFO] Re-run the same command to retry."
     fi
 
     if [[ "$ABORTED" == true ]]; then
@@ -857,15 +1022,20 @@ for REL in "${TARGETS[@]}"; do
     [[ "$ABORTED" == true ]] && break
 done
 
+GRAND_SESSION_DURATION=$(format_duration "$GRAND_SESSION_ELAPSED")
+GRAND_TOTAL_DURATION=$(format_duration "$GRAND_TOTAL_ELAPSED")
+
 echo
 echo "================================================"
 echo "PACS IMPORT FINISHED"
-echo "Total files : $GRAND_TOTAL"
-echo "Success     : $GRAND_SUCCESS"
-echo "Failed      : $GRAND_FAILED"
-[[ "$ABORTED" == true ]] && echo "Status      : STOPPED (re-run to resume)"
+echo "Total files  : $GRAND_TOTAL"
+echo "Success      : $GRAND_SUCCESS"
+echo "Failed       : $GRAND_FAILED"
+echo "Session time : $GRAND_SESSION_DURATION"
+echo "Total time   : $GRAND_TOTAL_DURATION"
+[[ "$ABORTED" == true ]] && echo "Status       : STOPPED (re-run to resume)"
 echo "------------------------------------------------"
-echo "Contributor : Rum Haidar Fauzan, S.Kom."
+echo "Contributor  : Rum Haidar Fauzan, S.Kom."
 echo "================================================"
 
 if [[ "$ABORTED" == true ]]; then
@@ -878,7 +1048,9 @@ send_tele "$FINAL_TITLE
 
 Total files: <b>$GRAND_TOTAL</b>
 Success: <b>$GRAND_SUCCESS</b>
-Failed: <b>$GRAND_FAILED</b>"
+Failed: <b>$GRAND_FAILED</b>
+Session time: <b>$GRAND_SESSION_DURATION</b>
+Total time: <b>$GRAND_TOTAL_DURATION</b>"
 
 if (( GRAND_FAILED > 0 )) || [[ "$ABORTED" == true ]]; then
     exit 1

@@ -193,18 +193,22 @@ Contoh:
 Contoh output `--status`:
 
 ```
-STATUS          TOTAL    SUCCESS  REMAINING  FOLDER
---------------------------------------------------------------------------
-DONE           152340     152340          0  2024
-RUNNING         98000      45000      53000  2025
-INDEXING            ?          0          ?  2026/01
+STATUS          TOTAL    SUCCESS  REMAINING         ELAPSED  FOLDER
+------------------------------------------------------------------------------------------
+DONE           152340     152340          0     00h 04m 12s  2023
+STOPPED         98000      45000      53000     00h 28m 40s  2024
+RUNNING      21405943     800000   20605943     01h 25m 10s  .
+INDEXING            ?          0          ?     00h 01m 05s  2026/01
 ```
 
 | Status     | Arti                                                                                      |
 | ---------- | ----------------------------------------------------------------------------------------- |
-| `INDEXING` | Daftar file belum selesai dibuat                                                          |
-| `RUNNING`  | Daftar file sudah ada, upload belum selesai (sedang jalan, terhenti, atau ada file gagal) |
+| `INDEXING` | Proses sedang berjalan membuat daftar file                                                |
+| `RUNNING`  | Daftar file sudah ada dan proses upload sedang aktif berjalan                             |
+| `STOPPED`  | Belum selesai, tetapi tidak ada proses yang sedang jalan (terhenti/menunggu di-resume)    |
 | `DONE`     | Semua file berhasil didaftarkan                                                           |
+
+Kolom `ELAPSED` menghitung **akumulasi waktu proses aktif saja** (jeda waktu ketika proses dihentikan `Ctrl+C`, server mati/reboot, atau menunggu dijalankan ulang tidak ikut dihitung).
 
 ---
 
@@ -337,6 +341,8 @@ Hal yang perlu diperhatikan:
 ├── .lock                          # lock agar tidak ada dua proses bersamaan
 └── 2025_1a2b3c4d5e/               # <nama folder>_<hash>, satu per target
     ├── meta                       # path target, total file, waktu indexing
+    ├── elapsed                    # total detik proses aktif yang sudah tersimpan
+    ├── active                     # PID & timestamp sesi aktif (hanya ada saat berjalan)
     ├── LIST_OK                    # penanda indexing selesai
     ├── COMPLETE                   # penanda semua file sukses
     ├── find_errors.log            # error saat membaca folder
