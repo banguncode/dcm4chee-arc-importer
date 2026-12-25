@@ -255,7 +255,7 @@ if [[ "$MODE" == "status" ]]; then
     printf '%-10s %10s %10s %10s  %s\n' "STATUS" "TOTAL" "SUCCESS" "REMAINING" "FOLDER"
     printf '%s\n' "--------------------------------------------------------------------------"
 
-    for META in "$STATE_DIR"/*/meta; do
+    for META in "$STATE_DIR"/.[!.]*/meta "$STATE_DIR"/..?*/meta "$STATE_DIR"/[!.]*/meta; do
         D="${META%/meta}"
 
         unset META_PATH META_TOTAL
