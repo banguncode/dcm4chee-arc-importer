@@ -116,6 +116,11 @@ while (( $# )); do
     shift
 done
 
+if ! [[ "$BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[ERROR] Invalid BATCH_SIZE: $BATCH_SIZE"
+    exit 1
+fi
+
 for CMD in curl jq find split date md5sum sed head tail wc tr; do
     if ! command -v "$CMD" >/dev/null 2>&1; then
         echo "[ERROR] Missing dependency: $CMD"
@@ -556,6 +561,7 @@ prepare_list() {
 LAST_HTTP=""
 LAST_ERR=""
 RESP_FILE="$STATE_DIR/.http_response.$$"
+CURL_ERR_FILE="$STATE_DIR/.curl_err.$$"
 CURRENT_STATE=""
 SLICE_START=0
 SESSION_ELAPSED=0
@@ -610,7 +616,7 @@ stop_target_timer() {
 
 cleanup() {
     stop_target_timer
-    rm -f "$RESP_FILE"
+    rm -f "$RESP_FILE" "$CURL_ERR_FILE"
 }
 
 trap cleanup EXIT
@@ -695,9 +701,51 @@ check_endpoint() {
     return 1
 }
 
-# Returns 0 = success, 1 = rejected by server, 2 = endpoint/server/auth unavailable.
+# Quietly test if the endpoint is alive right now (refreshes token on 401).
+# Returns 0 if endpoint is responsive, 1 if unreachable/unhealthy.
+probe_endpoint() {
+    local PCODE=""
+    local -a AUTH_HDR=()
+
+    [[ "$AUTH_ENABLED" == true ]] && AUTH_HDR=(-H "Authorization: Bearer $TOKEN")
+
+    PCODE=$(curl -sS \
+        --connect-timeout 5 \
+        --max-time 15 \
+        -o /dev/null \
+        -w "%{http_code}" \
+        -H "Expect:" \
+        "${AUTH_HDR[@]}" \
+        -H "Content-Type: text/plain" \
+        --data-binary "" \
+        "$API_URL" 2>/dev/null)
+
+    if [[ "$PCODE" == "401" && "$AUTH_ENABLED" == true ]]; then
+        log "[AUTH] Refreshing token..."
+        TOKEN=$(get_token) || return 1
+        AUTH_HDR=(-H "Authorization: Bearer $TOKEN")
+        PCODE=$(curl -sS \
+            --connect-timeout 5 \
+            --max-time 15 \
+            -o /dev/null \
+            -w "%{http_code}" \
+            -H "Expect:" \
+            "${AUTH_HDR[@]}" \
+            -H "Content-Type: text/plain" \
+            --data-binary "" \
+            "$API_URL" 2>/dev/null)
+    fi
+
+    case "$PCODE" in
+        200|202|204|409) return 0 ;;
+    esac
+
+    return 1
+}
+
+# Returns 0 = success, 1 = rejected/timed-out batch (can split), 2 = endpoint/server/auth unavailable.
 upload_chunk() {
-    local F="$1" MAX="$2" ATTEMPT=0 AUTH_RETRIES=0 CODE="000" DETAIL=""
+    local F="$1" MAX="$2" N="${3:-1}" ATTEMPT=0 AUTH_RETRIES=0 CODE="000" DETAIL="" REQ_T0 REQ_DUR
     local -a AUTH_HDR=()
 
     LAST_ERR=""
@@ -707,17 +755,22 @@ upload_chunk() {
         [[ "$AUTH_ENABLED" == true ]] && AUTH_HDR=(-H "Authorization: Bearer $TOKEN")
 
         : > "$RESP_FILE"
+        : > "$CURL_ERR_FILE"
+        REQ_T0=$SECONDS
+
         CODE=$(curl -sS \
             --connect-timeout 15 \
             --max-time 600 \
+            --keepalive-time 30 \
             -o "$RESP_FILE" \
             -w "%{http_code}" \
             -H "Expect:" \
             "${AUTH_HDR[@]}" \
             -H "Content-Type: text/plain" \
             --data-binary @"$F" \
-            "$API_URL" 2>/dev/null)
+            "$API_URL" 2>"$CURL_ERR_FILE")
 
+        REQ_DUR=$(( SECONDS - REQ_T0 ))
         CODE="${CODE:-000}"
 
         case "$CODE" in
@@ -754,10 +807,26 @@ upload_chunk() {
                 AUTH_RETRIES=0
                 ATTEMPT=$((ATTEMPT + 1))
                 DETAIL=$(extract_error "$RESP_FILE")
+                [[ -z "$DETAIL" ]] && DETAIL=$(extract_error "$CURL_ERR_FILE")
+
+                # If a multi-file batch dropped/timed out (000/502/504) after running for a while,
+                # check if the server is actually alive; if so, split immediately instead of
+                # repeating MAX retries of the same oversized batch.
+                if [[ "$SPLIT_ON_FAIL" == true ]] && (( N > 1 )) &&
+                   [[ "$CODE" =~ ^(000|502|504)$ ]] && (( REQ_DUR >= 20 || ATTEMPT >= 2 )); then
+                    sleep "$RETRY_DELAY"
+                    if probe_endpoint; then
+                        LAST_HTTP="$CODE"
+                        LAST_ERR="$DETAIL"
+                        log "[TIMEOUT] HTTP $CODE after ${REQ_DUR}s${DETAIL:+ ($DETAIL)}; endpoint is alive, splitting batch."
+                        return 1
+                    fi
+                fi
+
                 if [[ -n "$DETAIL" ]]; then
-                    log "[RETRY] HTTP $CODE ($ATTEMPT/$MAX): $DETAIL"
+                    log "[RETRY] HTTP $CODE ($ATTEMPT/$MAX, ${REQ_DUR}s): $DETAIL"
                 else
-                    log "[RETRY] HTTP $CODE ($ATTEMPT/$MAX)"
+                    log "[RETRY] HTTP $CODE ($ATTEMPT/$MAX, ${REQ_DUR}s)"
                 fi
                 (( ATTEMPT < MAX )) && sleep "$RETRY_DELAY"
                 ;;
@@ -766,8 +835,16 @@ upload_chunk() {
 
     LAST_HTTP="$CODE"
     LAST_ERR=$(extract_error "$RESP_FILE")
+    [[ -z "$LAST_ERR" ]] && LAST_ERR=$(extract_error "$CURL_ERR_FILE")
+
     case "$CODE" in
-        000|404|502|503|504)
+        404|503)
+            return 2
+            ;;
+        000|502|504)
+            if probe_endpoint; then
+                return 1
+            fi
             return 2
             ;;
     esac
@@ -782,10 +859,30 @@ process_chunk() {
     NAME=$(basename "$F")
     N=$(( $(wc -l < "$F") ))
 
+    if (( N > BATCH_SIZE )); then
+        HALF=$(( (N + 1) / 2 ))
+        log "[RESIZE] $NAME ($N files > BATCH_SIZE=$BATCH_SIZE), splitting: $HALF + $((N - HALF))"
+
+        head -n "$HALF" "$F"          > "${F}_a.tmp" &&
+        tail -n "+$((HALF + 1))" "$F" > "${F}_b.tmp" &&
+        mv "${F}_a.tmp" "${F}_a" &&
+        mv "${F}_b.tmp" "${F}_b" &&
+        mv "$F" "$F.split" || return 1
+
+        for C in "${F}_a" "${F}_b"; do
+            process_chunk "$C" "$MAX"
+            RC=$?
+            (( RC == 2 )) && return 2
+            (( RC == 1 )) && RES=1
+        done
+
+        return "$RES"
+    fi
+
     log "[BATCH] $NAME ($N files)"
     T0=$SECONDS
 
-    upload_chunk "$F" "$MAX"
+    upload_chunk "$F" "$MAX" "$N"
     RC=$?
     DUR=$(( SECONDS - T0 ))
 

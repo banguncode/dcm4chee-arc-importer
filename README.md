@@ -312,7 +312,8 @@ Detail:
    - `401`: token di-refresh tanpa mengurangi jatah `MAX_RETRY` upload, lalu dicoba lagi. Kalau autentikasi tidak dikonfigurasi atau tetap ditolak setelah refresh, proses dihentikan.
    - `403`, `405`, `406`, `415`: masalah hak akses/konfigurasi endpoint — proses langsung **dihentikan** tanpa membelah batch.
    - Kode lain: dicoba lagi sampai `MAX_RETRY` kali dengan jeda `RETRY_DELAY` detik sambil menampilkan ringkasan pesan error server.
-   - `000` (server mati/jaringan putus), `404` (endpoint/storage/AET tidak ditemukan atau WildFly sedang redeploy), `502`, `503`, `504` setelah semua percobaan habis: **seluruh proses dihentikan** supaya batch sehat tidak ikut dibelah dan salah ditandai gagal. Progres tetap tersimpan.
+   - `000` (koneksi putus/timeout), `502`, `504`: script mengecek apakah endpoint dcm4chee sebenarnya masih hidup. Kalau **masih hidup** (artinya batch terlalu berat hingga melewati batas timeout koneksi/proxy), batch langsung **dibelah dua** agar waktu request lebih pendek. Kalau server memang **tidak terjangkau**, proses dihentikan setelah `MAX_RETRY` supaya file tidak salah ditandai gagal.
+   - `404` (endpoint/storage/AET tidak ditemukan atau WildFly sedang redeploy), `503` setelah semua percobaan habis: **seluruh proses dihentikan** dan progres tetap tersimpan.
 5. **Isolasi file gagal.** Kalau server menolak isi sebuah chunk (misal `500` atau `400` akibat file korup), chunk dibelah dua dan tiap belahan dicoba lagi (`SPLIT_RETRY` kali). Proses berulang sampai tersisa file tunggal yang ditolak. File itu ditandai `.fail` dan dicatat di `failed_files.txt`. Akibatnya, satu file rusak tidak menggagalkan ribuan file lain dalam batch yang sama.
 6. **Laporan.** Setelah tiap target selesai, script mencetak ringkasan (total, sukses, gagal) dan mengirimnya ke Telegram. Di akhir dicetak ringkasan seluruh target.
 
@@ -328,7 +329,7 @@ Detail:
 Hal yang perlu diperhatikan:
 
 - Daftar file dibuat **sekali** saat indexing. File baru yang masuk ke folder setelah itu **tidak ikut** sampai target di-`--reset`.
-- Mengubah `BATCH_SIZE` tidak berpengaruh pada target yang sudah di-index. Gunakan `--reset` kalau ingin ukuran batch baru.
+- Mengecilkan `BATCH_SIZE` akan otomatis memecah chunk pending yang lebih besar saat diproses (tanpa perlu `--reset`). Gunakan `--reset` hanya kalau ingin memperbesar ukuran chunk dari awal.
 - State dibedakan berdasarkan path asli storage + folder target. Target `2025` dan `/media/pacs/fs1/2025` memakai state yang sama.
 - Ctrl+C atau `kill` (SIGTERM) menghentikan proses dengan rapi. Progres tersimpan dan notifikasi "interrupted" dikirim.
 
